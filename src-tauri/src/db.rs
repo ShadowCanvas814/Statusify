@@ -184,23 +184,14 @@ pub fn now_iso() -> String {
     chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
 }
 
-/// Saved lyrics from the withdrawn source (see lyrics::is_withdrawn) that came
-/// spelled backwards are forgotten, so the song gets new ones the next time it
-/// plays. The good ones stay.
-fn drop_reversed(db: &Connection) -> rusqlite::Result<()> {
-    let rows: Vec<(String, String)> = db
-        .prepare("SELECT track_uri, synced FROM lyrics WHERE source LIKE 'Spicy%'")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    let mut n = 0;
-    for (uri, synced) in rows {
-        let lines: Vec<Line> = serde_json::from_str(&synced).unwrap_or_default();
-        if crate::lyrics::looks_reversed(&lines) {
-            n += db.execute("DELETE FROM lyrics WHERE track_uri=? AND source LIKE 'Spicy%'", [uri])?;
-        }
-    }
-    if n > 0 {
-        crate::log(&format!("Forgot the saved lyrics of {n} songs that were backwards; they are fetched again"));
+/// Discard cached sheets from the withdrawn source, including pinned copies.
+/// Capitalization cannot reliably distinguish backwards lyrics from valid ones.
+/// Supported providers can replace these sheets without losing play history.
+fn drop_withdrawn_lyrics(db: &Connection) -> rusqlite::Result<()> {
+    let n = db.execute("DELETE FROM lyrics WHERE source LIKE 'Spicy%'", [])?;
+    let pins = db.execute("DELETE FROM lyric_pins WHERE source LIKE 'Spicy%'", [])?;
+    if n + pins > 0 {
+        crate::log(&format!("Forgot {n} cached and {pins} pinned sheets from the withdrawn lyrics source"));
     }
     Ok(())
 }
@@ -212,7 +203,7 @@ impl Store {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.execute_batch(SCHEMA)?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
-        if let Err(e) = drop_reversed(&db) {
+        if let Err(e) = drop_withdrawn_lyrics(&db) {
             crate::log(&format!("Could not check the saved lyrics: {e}"));
         }
         Ok(Store {
@@ -873,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn backwards_lyrics_of_the_withdrawn_source_are_forgotten_and_the_rest_kept() {
+    fn cached_lyrics_of_the_withdrawn_source_are_forgotten_and_other_sources_kept() {
         let d = tmp();
         let line = |w: &str| Line { start_ms: 0, words: w.into() };
         let good = vec![line("And if you want to use me"), line("I could be your puppet"), line("Yeah")];
@@ -883,14 +874,20 @@ mod tests {
             ("good", &good, "Spicy"),
             ("bad", &bad, "Spicy"),
             ("early", &bad, "Spicy · preloaded"),
+            ("fallback", &good, "Spotify (Spicy fallback)"),
             ("other", &bad, "LRCLIB"),
         ] {
-            s.save_lyrics(uri, &Lyrics { mode: "synced".into(), synced: lines.clone(), plain: vec![], source: source.into() }).unwrap();
+            let sheet = Lyrics { mode: "synced".into(), synced: lines.clone(), plain: vec![], source: source.into() };
+            s.save_lyrics(uri, &sheet).unwrap();
+            s.set_pin(uri, &sheet).unwrap();
         }
         drop(s);
         let s = Store::open(&d).unwrap();
-        let kept: Vec<&str> = ["good", "bad", "early", "other"].into_iter().filter(|u| s.cached(u).is_some()).collect();
-        assert_eq!(kept, ["good", "other"]);
+        let uris = ["good", "bad", "early", "other", "fallback"];
+        let kept: Vec<&str> = uris.into_iter().filter(|u| s.cached(u).is_some()).collect();
+        assert_eq!(kept, ["other", "fallback"]);
+        let pinned: Vec<&str> = uris.into_iter().filter(|u| s.pinned(u).is_some()).collect();
+        assert_eq!(pinned, ["other", "fallback"]);
     }
 
     #[test]
